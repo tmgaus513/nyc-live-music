@@ -1098,6 +1098,24 @@ const daysOld = Math.floor((new Date(TODAY) - new Date(DATA_DATE)) / 86400000);
    Everything below is per-device. Nothing is sent anywhere: the people
    list and the favourites live only in this browser's localStorage.
    ====================================================================== */
+/* ======================================================================
+   ACCOUNTS — optional cloud sync of your people list and favourites.
+   Fill CLOUD in and the page grows a Sign in button; leave it empty and
+   everything below is inert and the page behaves exactly as before.
+   The anon key is meant to be public: row-level security in the database
+   is what keeps one person's row private from everyone else.
+   ====================================================================== */
+const CLOUD = {
+  url: "__SUPABASE_URL__",
+  anonKey: "__SUPABASE_ANON_KEY__",
+  syncFriends: true,
+  sdk: "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"
+};
+const cloudConfigured = () => /^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(CLOUD.url || "") && (CLOUD.anonKey || "").length > 40;
+
+let SB = null, SESSION = null, pushTimer = null, syncState = "off";
+const LASTSYNC = "gighub.lastsync.v1";
+
 const PKEY = "gighub.prefs.v1";
 function loadPrefs(){
   try{
@@ -1105,7 +1123,8 @@ function loadPrefs(){
     return {friends: Array.isArray(p.friends)?p.friends:[], favs: Array.isArray(p.favs)?p.favs:[], hidden: Array.isArray(p.hidden)?p.hidden:[]};
   }catch(e){ return {friends:[], favs:[], hidden:[]}; }
 }
-function savePrefs(){ try{ localStorage.setItem(PKEY, JSON.stringify(PREFS)); }catch(e){} }
+function savePrefs(skipPush){ try{ localStorage.setItem(PKEY, JSON.stringify(PREFS)); }catch(e){}
+  if(!skipPush && typeof schedulePush === "function") schedulePush(); }
 let PREFS = loadPrefs();
 E.forEach((e,i)=>{ e.__i = i; });
 
@@ -1490,6 +1509,8 @@ function renderForYou(){
     + '</div><div class="fybtns">'
     + '<button class="fybtn" id="fyPeople">Your people <b>' + nF + '</b></button>'
     + '<button class="fybtn" id="fyFavs">Favourite artists <b>' + nV + '</b></button>'
+    + (typeof cloudConfigured === "function" && cloudConfigured()
+        ? '<button class="fybtn" id="fyAuth">' + esc(authLabel()) + '</button>' : '')
     + '</div></div>';
 
   if(!nF && !nV){
@@ -1522,6 +1543,7 @@ function renderForYou(){
   host.querySelectorAll(".fytab").forEach(b => b.onclick = () => { fyTab = b.dataset.t; renderForYou(); });
   document.getElementById("fyPeople").onclick = peopleModal;
   document.getElementById("fyFavs").onclick = favsModal;
+  const ab = document.getElementById("fyAuth"); if(ab) ab.onclick = authModal;
 }
 
 /* ---- favourite / star toggles ------------------------------------------ */
@@ -1621,6 +1643,123 @@ function peopleModal(){
   };
 }
 renderForYou();
+
+
+
+
+function setSyncState(s){ syncState = s; const b = document.getElementById("fyAuth"); if(b) b.textContent = authLabel(); }
+function authLabel(){
+  if(!cloudConfigured()) return "";
+  if(SESSION && SESSION.user) return (syncState === "saving" ? "Saving… " : "") + (SESSION.user.email || "Signed in");
+  return syncState === "working" ? "…" : "Sign in to sync";
+}
+function loadScript(src){
+  return new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = src; s.async = true; s.onload = res; s.onerror = () => rej(new Error("sdk"));
+    document.head.appendChild(s);
+  });
+}
+async function initCloud(){
+  if(!cloudConfigured()) return;
+  try{
+    if(!window.supabase) await loadScript(CLOUD.sdk);
+    SB = window.supabase.createClient(CLOUD.url.replace(/\/$/, ""), CLOUD.anonKey, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+    });
+    const { data } = await SB.auth.getSession();
+    SESSION = data && data.session;
+    SB.auth.onAuthStateChange(async (_evt, sess) => {
+      const had = !!SESSION; SESSION = sess;
+      setSyncState("off"); renderForYou();
+      if(sess && !had) await pullMerge();
+    });
+    renderForYou();
+    if(SESSION) await pullMerge();
+  }catch(e){ SB = null; }
+}
+/* first sign-in on a device merges; after that the newer side wins */
+async function pullMerge(){
+  if(!SB || !SESSION) return;
+  setSyncState("working");
+  try{
+    const uid = SESSION.user.id;
+    const { data, error } = await SB.from("prefs").select("favs,hidden,friends,updated_at").eq("user_id", uid).maybeSingle();
+    if(error) throw error;
+    const everSynced = !!localStorage.getItem(LASTSYNC);
+    if(!data){ await pushNow(); setSyncState("off"); return; }
+    const remoteNewer = everSynced && data.updated_at && new Date(data.updated_at).getTime() > Number(localStorage.getItem(LASTSYNC) || 0);
+    if(!everSynced){
+      const key = f => nrm(typeof f === "string" ? f : f.n);
+      const seenF = new Set(PREFS.friends.map(key));
+      (data.friends || []).forEach(f => { const k = key(f); if(k && !seenF.has(k)){ seenF.add(k); PREFS.friends.push(f); } });
+      PREFS.favs   = [...new Set(PREFS.favs.concat(data.favs || []))];
+      PREFS.hidden = [...new Set(PREFS.hidden.concat(data.hidden || []))];
+      savePrefs(true); await pushNow();
+    } else if(remoteNewer){
+      PREFS.favs = data.favs || []; PREFS.hidden = data.hidden || [];
+      if(CLOUD.syncFriends) PREFS.friends = data.friends || [];
+      savePrefs(true);
+      try{ localStorage.setItem(LASTSYNC, String(Date.now())); }catch(e){}
+    } else {
+      await pushNow();
+    }
+    renderForYou(); render();
+  }catch(e){}
+  setSyncState("off");
+}
+async function pushNow(){
+  if(!SB || !SESSION) return;
+  setSyncState("saving");
+  try{
+    const row = { user_id: SESSION.user.id, favs: PREFS.favs, hidden: PREFS.hidden,
+                  friends: CLOUD.syncFriends ? PREFS.friends : [] };
+    const { error } = await SB.from("prefs").upsert(row, { onConflict: "user_id" });
+    if(!error) try{ localStorage.setItem(LASTSYNC, String(Date.now())); }catch(e){}
+  }catch(e){}
+  setSyncState("off");
+}
+function schedulePush(){
+  if(!SB || !SESSION) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushNow, 1500);
+}
+function authModal(){
+  if(SESSION && SESSION.user){
+    const d = modal("You’re signed in", esc(SESSION.user.email || ""),
+      '<div class="fymore">Your people list and your stars sync to this account. ' +
+      (CLOUD.syncFriends ? "" : "Your people list stays on this device and is not synced. ") +
+      'Sign in on another device with the same address and it all comes across.</div>',
+      '<button class="fybtn" id="auPush">Sync now</button><button class="fybtn" id="auOut">Sign out</button>');
+    d.querySelector("#auPush").onclick = async () => { await pushNow(); d.remove(); };
+    d.querySelector("#auOut").onclick = async () => {
+      try{ await SB.auth.signOut(); }catch(e){}
+      try{ localStorage.removeItem(LASTSYNC); }catch(e){}
+      SESSION = null; d.remove(); renderForYou();
+    };
+    return;
+  }
+  const d = modal("Sign in to sync",
+    "We email you a link — no password to pick or remember. Your stars and your people follow you to any device you sign in on.",
+    '<input type="email" id="auEmail" placeholder="you@example.com" autocomplete="email" ' +
+    'style="width:100%;font:inherit;font-size:14px;border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--bg)">' +
+    '<div class="fymore" id="auMsg"></div>',
+    '<button class="fybtn" id="auSend">Email me a link</button>');
+  const inp = d.querySelector("#auEmail"), msg = d.querySelector("#auMsg");
+  inp.focus();
+  const send = async () => {
+    const email = (inp.value || "").trim();
+    if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ msg.textContent = "That does not look like an email address."; return; }
+    msg.textContent = "Sending…";
+    try{
+      const { error } = await SB.auth.signInWithOtp({ email, options: { emailRedirectTo: location.origin + location.pathname } });
+      msg.textContent = error ? ("Could not send it: " + error.message) : "Check your email and open the link on this device.";
+    }catch(e){ msg.textContent = "Could not send it just now."; }
+  };
+  d.querySelector("#auSend").onclick = send;
+  inp.addEventListener("keydown", e => { if(e.key === "Enter") send(); });
+}
+initCloud();
 
 </script>
 <button id="installbtn" type="button">&#8595;&nbsp;Install app</button>
