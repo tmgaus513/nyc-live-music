@@ -1381,7 +1381,7 @@ function scoreEvent(e, ctx){
   const c = ctx.count[an] || 1;
   if(c <= 1){ s += 22; why.push({k:"rare", t:"one night only"}); }
   else if(c >= 4){ s -= 18; }
-  if(/free|no cover|no music charge/i.test(e.p||"")){ s += 8; why.push({k:"free", t:"free"}); }
+  if(/free|no cover|no music charge/i.test(e.p||"")){ s += 8; }
   if(/jam session|open mic|karaoke/i.test(e.a)){ s -= 25; }
   return {s: s, why: why, hits: hits};
 }
