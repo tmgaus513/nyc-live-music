@@ -761,16 +761,33 @@ E.forEach((e,i)=>{ e.__i = i; });
 const nrm = s => (s||"").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^a-z0-9]+/g," ").trim();
 const esc = s => String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 
-/* a one-off hand-off from the collector: window.name may carry a seed */
+/* a one-off hand-off from the collector: #seed=<json> or window.name may carry it.
+   Consumed once and wiped from the URL; nothing is ever sent anywhere. */
 (function seedFromHandoff(){
+  function merge(arr){
+    if(!Array.isArray(arr)) return 0;
+    var seen = new Set(PREFS.friends.map(function(f){return nrm(f.n)}));
+    var n = 0;
+    arr.slice(0, 5000).forEach(function(f){
+      var o = (typeof f === "string") ? {n:f} : f;
+      if(!o || typeof o.n !== "string") return;
+      var k = nrm(o.n);
+      if(k && !seen.has(k)){ seen.add(k); PREFS.friends.push({n:o.n.slice(0,80), h:(o.h||"").slice(0,40), s:(o.s||"import").slice(0,12)}); n++; }
+    });
+    if(n) savePrefs();
+    return n;
+  }
   try{
-    if(!window.name || window.name.indexOf('{"__gighubSeed"') !== 0) return;
-    const d = JSON.parse(window.name); window.name = "";
-    if(!d.friends || !Array.isArray(d.friends)) return;
-    const seen = new Set(PREFS.friends.map(f=>nrm(f.n)));
-    d.friends.forEach(f=>{ const k=nrm(f.n); if(k && !seen.has(k)){ seen.add(k); PREFS.friends.push(f); } });
-    savePrefs();
-  }catch(e){}
+    var h = location.hash || "";
+    if(h.indexOf("#seed=") === 0){
+      var d = JSON.parse(decodeURIComponent(h.slice(6)));
+      history.replaceState(null, "", location.pathname + location.search);
+      merge(d && d.friends);
+    } else if(window.name && window.name.indexOf('{"__gighubSeed"') === 0){
+      var w = JSON.parse(window.name); window.name = "";
+      merge(w && w.friends);
+    }
+  }catch(e){ try{ history.replaceState(null,"",location.pathname); }catch(e2){} }
 })();
 
 
